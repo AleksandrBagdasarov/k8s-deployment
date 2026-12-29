@@ -1,0 +1,9 @@
+services:
+  linux-server:
+    image: ubuntu:24.04
+    container_name: local-linux-server
+    working_dir: /workspace
+    volumes:
+      - .:/workspace
+    command: ["sleep", "infinity"]
+    restart: unless-stopped

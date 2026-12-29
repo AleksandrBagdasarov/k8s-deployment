@@ -1,0 +1,31 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Local environment and credentials
+.env
+.env.*
+!.env.example
+*kubeconfig*
+specs/
+
+# Logs and local runtime files
+*.log
+
+# Editor and operating system files
+.opencode/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
