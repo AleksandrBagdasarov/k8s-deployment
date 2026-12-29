@@ -6,6 +6,13 @@ from src.main import app
 client = TestClient(app)
 
 
+def test_root_returns_blue_color() -> None:
+    response = client.get("/")
+
+    assert response.status_code == 200
+    assert response.json() == {"message": "hello world!", "color": "blue"}
+
+
 def test_health_check_returns_ok() -> None:
     response = client.get("/health")
 
