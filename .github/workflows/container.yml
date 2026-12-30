@@ -40,6 +40,9 @@ jobs:
     if: github.event_name == 'push'
     needs: test
     runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+      image: ${{ steps.image.outputs.name }}
     permissions:
       contents: read
       packages: write
@@ -73,6 +76,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push image
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -82,3 +86,79 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  deploy-production:
+    if: github.ref == 'refs/heads/main'
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: production-blue-green-deploy
+      cancel-in-progress: false
+    steps:
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v4
+
+      - name: Configure cluster access
+        env:
+          KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+        run: |
+          install -d -m 700 "$HOME/.kube"
+          printf '%s' "$KUBECONFIG_B64" | base64 --decode > "$HOME/.kube/config"
+          chmod 600 "$HOME/.kube/config"
+          echo "KUBECONFIG=$HOME/.kube/config" >> "$GITHUB_ENV"
+
+      - name: Select inactive color
+        id: color
+        run: |
+          active=$(kubectl get service k8s-deployment-public -n default \
+            -o jsonpath='{.spec.selector.app}')
+          case "$active" in
+            k8s-deployment)
+              echo "deployment=k8s-deployment-green" >> "$GITHUB_OUTPUT"
+              echo "selector=k8s-deployment-green" >> "$GITHUB_OUTPUT"
+              ;;
+            k8s-deployment-green)
+              echo "deployment=k8s-deployment" >> "$GITHUB_OUTPUT"
+              echo "selector=k8s-deployment" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "Unexpected active Service selector: $active" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Deploy candidate image
+        env:
+          IMAGE: ${{ needs.build-and-push.outputs.image }}@${{ needs.build-and-push.outputs.digest }}
+        run: |
+          kubectl set image "deployment/${{ steps.color.outputs.deployment }}" \
+            "app=$IMAGE" -n default
+          kubectl rollout status "deployment/${{ steps.color.outputs.deployment }}" \
+            -n default --timeout=180s
+
+      - name: Health-check candidate before traffic switch
+        env:
+          DEPLOYMENT: ${{ steps.color.outputs.deployment }}
+        run: |
+          kubectl port-forward "deployment/$DEPLOYMENT" 18000:8000 -n default \
+            >"$RUNNER_TEMP/port-forward.log" 2>&1 &
+          port_forward_pid=$!
+          trap 'kill "$port_forward_pid" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:18000/health; then
+              echo
+              exit 0
+            fi
+            sleep 2
+          done
+          cat "$RUNNER_TEMP/port-forward.log"
+          echo "Candidate health check failed; traffic was not switched." >&2
+          exit 1
+
+      - name: Switch public Service to candidate
+        env:
+          SELECTOR: ${{ steps.color.outputs.selector }}
+        run: |
+          kubectl patch service k8s-deployment-public -n default --type merge \
+            -p "{\"spec\":{\"selector\":{\"app\":\"$SELECTOR\"}}}"
