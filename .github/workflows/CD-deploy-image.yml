@@ -4,11 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       image:
-        description: >-
-          GHCR image built by CI, using a sha tag or immutable digest
-          (for example ghcr.io/aleksandrbagdasarov/k8s-deployment:sha-abcdef0)
+        description: Choose the main image or one of the pinned recent CI images
         required: true
-        type: string
+        type: choice
+        options:
+          - main
+          - sha-a6a760e
+          - sha-83d9c29
+          - sha-4b64a73
 
 permissions:
   contents: read
@@ -17,6 +20,9 @@ jobs:
   deploy-production:
     runs-on: ubuntu-latest
     environment: production
+    permissions:
+      contents: read
+      packages: read
     concurrency:
       group: production-blue-green-deploy
       cancel-in-progress: false
@@ -38,15 +44,35 @@ jobs:
           chmod 600 "$HOME/.kube/config"
           echo "KUBECONFIG=$HOME/.kube/config" >> "$GITHUB_ENV"
 
-      - name: Validate image reference
+      - name: Validate image tag
         env:
-          IMAGE: ${{ inputs.image }}
+          IMAGE_TAG: ${{ inputs.image }}
         run: |
-          if [[ ! "$IMAGE" =~ ^ghcr\.io/aleksandrbagdasarov/k8s-deployment:(sha-[a-f0-9]{7,40})$ ]] \
-            && [[ ! "$IMAGE" =~ ^ghcr\.io/aleksandrbagdasarov/k8s-deployment@sha256:[a-f0-9]{64}$ ]]; then
-            echo "::error::Use this repository's GHCR image with a sha tag or sha256 digest."
+          if [[ "$IMAGE_TAG" != "main" && ! "$IMAGE_TAG" =~ ^sha-[a-f0-9]{7,40}$ ]]; then
+            echo "::error::Choose main or a CI-generated sha tag."
             exit 1
           fi
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve selected tag to immutable image digest
+        id: image
+        env:
+          IMAGE_TAG: ${{ inputs.image }}
+        run: |
+          image="ghcr.io/aleksandrbagdasarov/k8s-deployment:$IMAGE_TAG"
+          docker pull "$image"
+          digest=$(docker image inspect "$image" --format='{{index .RepoDigests 0}}')
+          if [[ ! "$digest" =~ ^ghcr\.io/aleksandrbagdasarov/k8s-deployment@sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::Could not resolve the selected image to a valid digest."
+            exit 1
+          fi
+          echo "reference=$digest" >> "$GITHUB_OUTPUT"
 
       - name: Select inactive color
         id: color
@@ -70,7 +96,7 @@ jobs:
 
       - name: Deploy candidate image
         env:
-          IMAGE: ${{ inputs.image }}
+          IMAGE: ${{ steps.image.outputs.reference }}
         run: |
           kubectl set image "deployment/${{ steps.color.outputs.deployment }}" \
             "app=$IMAGE" -n default
