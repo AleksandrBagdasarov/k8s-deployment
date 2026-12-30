@@ -1,0 +1,104 @@
+name: Deploy image
+
+on:
+  workflow_dispatch:
+    inputs:
+      image:
+        description: >-
+          GHCR image built by CI, using a sha tag or immutable digest
+          (for example ghcr.io/aleksandrbagdasarov/k8s-deployment:sha-abcdef0)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  deploy-production:
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: production-blue-green-deploy
+      cancel-in-progress: false
+    steps:
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v4
+
+      - name: Configure cluster access
+        env:
+          KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+        run: |
+          if [[ -z "$KUBECONFIG_B64" ]]; then
+            echo "::error::Set KUBECONFIG_B64 in the production environment."
+            exit 1
+          fi
+          install -d -m 700 "$HOME/.kube"
+          printf '%s' "$KUBECONFIG_B64" | base64 --decode > "$HOME/.kube/config"
+          test -s "$HOME/.kube/config"
+          chmod 600 "$HOME/.kube/config"
+          echo "KUBECONFIG=$HOME/.kube/config" >> "$GITHUB_ENV"
+
+      - name: Validate image reference
+        env:
+          IMAGE: ${{ inputs.image }}
+        run: |
+          if [[ ! "$IMAGE" =~ ^ghcr\.io/aleksandrbagdasarov/k8s-deployment:(sha-[a-f0-9]{7,40})$ ]] \
+            && [[ ! "$IMAGE" =~ ^ghcr\.io/aleksandrbagdasarov/k8s-deployment@sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::Use this repository's GHCR image with a sha tag or sha256 digest."
+            exit 1
+          fi
+
+      - name: Select inactive color
+        id: color
+        run: |
+          active=$(kubectl get service k8s-deployment-public -n default \
+            -o jsonpath='{.spec.selector.app}')
+          case "$active" in
+            k8s-deployment)
+              echo "deployment=k8s-deployment-green" >> "$GITHUB_OUTPUT"
+              echo "selector=k8s-deployment-green" >> "$GITHUB_OUTPUT"
+              ;;
+            k8s-deployment-green)
+              echo "deployment=k8s-deployment" >> "$GITHUB_OUTPUT"
+              echo "selector=k8s-deployment" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "Unexpected active Service selector: $active" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Deploy candidate image
+        env:
+          IMAGE: ${{ inputs.image }}
+        run: |
+          kubectl set image "deployment/${{ steps.color.outputs.deployment }}" \
+            "app=$IMAGE" -n default
+          kubectl rollout status "deployment/${{ steps.color.outputs.deployment }}" \
+            -n default --timeout=180s
+
+      - name: Health-check candidate before traffic switch
+        env:
+          DEPLOYMENT: ${{ steps.color.outputs.deployment }}
+        run: |
+          kubectl port-forward "deployment/$DEPLOYMENT" 18000:8000 -n default \
+            >"$RUNNER_TEMP/port-forward.log" 2>&1 &
+          port_forward_pid=$!
+          trap 'kill "$port_forward_pid" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:18000/health; then
+              echo
+              exit 0
+            fi
+            sleep 2
+          done
+          cat "$RUNNER_TEMP/port-forward.log"
+          echo "Candidate health check failed; traffic was not switched." >&2
+          exit 1
+
+      - name: Switch public Service to candidate
+        env:
+          SELECTOR: ${{ steps.color.outputs.selector }}
+        run: |
+          kubectl patch service k8s-deployment-public -n default --type merge \
+            -p "{\"spec\":{\"selector\":{\"app\":\"$SELECTOR\"}}}"
