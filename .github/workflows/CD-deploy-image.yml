@@ -3,15 +3,18 @@ name: Deploy image
 on:
   workflow_dispatch:
     inputs:
-      image:
-        description: Choose the main image or one of the pinned recent CI images
+      image_branch:
+        description: Branch image to deploy when no SHA tag is provided
         required: true
         type: choice
         options:
           - main
-          - sha-a6a760e
-          - sha-83d9c29
-          - sha-4b64a73
+          - development
+      sha_tag:
+        description: Optional specific CI image tag, for example sha-14a6445
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -44,14 +47,28 @@ jobs:
           chmod 600 "$HOME/.kube/config"
           echo "KUBECONFIG=$HOME/.kube/config" >> "$GITHUB_ENV"
 
-      - name: Validate image tag
+      - name: Select and validate image tag
+        id: tag
         env:
-          IMAGE_TAG: ${{ inputs.image }}
+          IMAGE_BRANCH: ${{ inputs.image_branch }}
+          SHA_TAG: ${{ inputs.sha_tag }}
         run: |
-          if [[ "$IMAGE_TAG" != "main" && ! "$IMAGE_TAG" =~ ^sha-[a-f0-9]{7,40}$ ]]; then
-            echo "::error::Choose main or a CI-generated sha tag."
-            exit 1
+          if [[ -n "$SHA_TAG" ]]; then
+            if [[ ! "$SHA_TAG" =~ ^sha-[a-f0-9]{7,40}$ ]]; then
+              echo "::error::SHA tag must look like sha-14a6445."
+              exit 1
+            fi
+            image_tag="$SHA_TAG"
+          else
+            case "$IMAGE_BRANCH" in
+              main|development) image_tag="$IMAGE_BRANCH" ;;
+              *)
+                echo "::error::Choose main or development."
+                exit 1
+                ;;
+            esac
           fi
+          echo "tag=$image_tag" >> "$GITHUB_OUTPUT"
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
@@ -63,7 +80,7 @@ jobs:
       - name: Resolve selected tag to immutable image digest
         id: image
         env:
-          IMAGE_TAG: ${{ inputs.image }}
+          IMAGE_TAG: ${{ steps.tag.outputs.tag }}
         run: |
           image="ghcr.io/aleksandrbagdasarov/k8s-deployment:$IMAGE_TAG"
           docker pull "$image"
